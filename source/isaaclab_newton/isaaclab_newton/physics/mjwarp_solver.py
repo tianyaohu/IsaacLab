@@ -26,19 +26,10 @@ logger = logging.getLogger(__name__)
 
 _SENSORS_BY_STATE_ATTRIBUTE = {"body_qdd": "the IMU or PVA sensor", "body_parent_f": "the joint-wrench sensor"}
 
-_MUJOCO_WARP_OVERFLOW_LABELS = {
+_OVERFLOW_LABEL_OVERRIDES = {
+    "SOLVER_NCONMAX": "solver contact buffer (nconmax)",
+    "CONTACT_PIPELINE": "collision pipeline contact buffer (rigid_contact_max)",
     "NEFC": "constraint rows (njmax)",
-    "NJMAX_NNZ": "constraint Jacobian nonzeros (njmax_nnz)",
-    "BROADPHASE": "broadphase buffer",
-    "NARROWPHASE": "narrowphase/contact buffer",
-    "CCD": "CCD buffer",
-    "HFIELD": "height-field collision buffer",
-    "CONTACT_MATCH": "contact-match sensor buffer",
-    "NVMAX": "island active-DOF buffer (nvmax)",
-    "EPA_HORIZON": "EPA horizon buffer",
-    "ITERATIONS": "solver iteration cap (iterations)",
-    "LS_ITERATIONS": "line-search iteration cap (ls_iterations)",
-    "TACTILE": "tactile sensor collision-pair buffer",
 }
 
 
@@ -287,13 +278,11 @@ class MJWarpSolver(NewtonSolver):
 @cache
 def _overflow_labels() -> dict[int, str]:
     """Return user-facing labels for Newton and MuJoCo Warp overflow bits."""
-    labels = {
-        int(SolverMuJoCo.OverflowBits.CONTACT_PIPELINE): "collision pipeline contact buffer (rigid_contact_max)",
-        int(SolverMuJoCo.OverflowBits.SOLVER_NCONMAX): "solver contact buffer (nconmax)",
-    }
+    labels = {}
+    for flag in SolverMuJoCo.OverflowBits:
+        labels[int(flag)] = _OVERFLOW_LABEL_OVERRIDES.get(flag.name, flag.name.lower())
     _, mujoco_warp = SolverMuJoCo.import_mujoco()
-    for name, label in _MUJOCO_WARP_OVERFLOW_LABELS.items():
-        flag = getattr(mujoco_warp.OverflowType, name, None)
-        if flag is not None:
-            labels[int(flag)] = label
+    for flag in mujoco_warp.OverflowType:
+        if flag.name not in {"NONE", "ALL"}:
+            labels[int(flag)] = _OVERFLOW_LABEL_OVERRIDES.get(flag.name, flag.name.lower())
     return labels
