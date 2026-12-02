@@ -74,6 +74,14 @@ the collision pipeline's ``rigid_contact_max``, and MuJoCo Warp's broadphase,
 narrowphase, CCD, height-field, and related buffers. Each buffer is reported
 once per solver instance.
 
+To report overflows in every run, set ``MJWarpSolverCfg.overflow_action="warn"``;
+to stop a run at the first overflow instead of training on dropped contacts or
+constraint rows, set it to ``"raise"``. Both read the overflow bits once per
+environment step, which synchronizes the device. ``MJWarpSolver.peak_usage()``
+then returns the largest constraint-row and contact counts seen, for sizing
+``njmax`` and ``nconmax``. Solver iteration limits share MuJoCo Warp's overflow
+mask but are reported as non-convergence and never raise.
+
 Increase the relevant capacity when diagnostics show an overflow, contacts
 disappear in dense states, or behavior changes with object count. Measure the
 worst case across resets and randomized scenes, add task-specific headroom, and

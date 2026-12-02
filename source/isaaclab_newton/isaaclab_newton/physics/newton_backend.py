@@ -539,7 +539,7 @@ class NewtonBackend:
         solver = self.solver = ops.native
         # A newly built solver already reflects the setup-time model. Subsequent changes remain queued.
         self.model_changes.clear()
-        diagnostic = ops._diagnostic_observables() if self.cfg.debug_mode else frozenset()
+        diagnostic = ops._diagnostic_observables(self.cfg.debug_mode)
         self._diagnostic_observable_kinds = diagnostic
         if initial_body_variants:
             # MuJoCo compiles one geom layout for all worlds, before their variants diverge.

@@ -85,6 +85,7 @@ class MJWarpSolver(NewtonSolver):
         super().__init__(cfg, model, mode, env_template)
         self._step_observables: SolverBase.Observables | None = None
         self._warned_overflow_bits: int = 0
+        self._peak_usage: dict[str, tuple[int, int]] = {}
 
     @classmethod
     def applied_deterministic_mode(cls, cfg: MJWarpSolverCfg, mode: wp.DeterministicMode) -> wp.DeterministicMode:
@@ -209,10 +210,12 @@ class MJWarpSolver(NewtonSolver):
             solver._update_mjc_data(data, solver.model, state, world_mask=world_mask)
 
     def check_step(self, captured: bool, debug: bool) -> None:
-        """Log MuJoCo capacity-overflow and convergence diagnostics in debug mode."""
+        """Report capacity overflows (see :attr:`MJWarpSolverCfg.overflow_action`) and, in debug mode, convergence."""
+        if debug or self.cfg.overflow_action != "debug":
+            self._record_peak_usage()
+            self._warn_overflow()
         if not debug:
             return
-        self._warn_overflow()
         solver = self.native
         niter = solver.mjw_data.solver_niter.numpy()
         data = {"max": np.max(niter), "mean": np.mean(niter), "min": np.min(niter), "std": np.std(niter)}
@@ -227,9 +230,9 @@ class MJWarpSolver(NewtonSolver):
 
         return create_mjwarp_tendon_control(articulation, model)
 
-    def _diagnostic_observables(self) -> frozenset[str]:
-        """Return the overflow observable needed for debug diagnostics, when the backend supports it."""
-        if self.cfg.use_mujoco_cpu:
+    def _diagnostic_observables(self, debug: bool) -> frozenset[str]:
+        """Return the overflow observable needed for overflow reports, when enabled and supported by the backend."""
+        if self.cfg.use_mujoco_cpu or not (debug or self.cfg.overflow_action != "debug"):
             return frozenset()
         return frozenset({SolverMuJoCo.ObservableKind.OVERFLOW})
 
@@ -245,6 +248,16 @@ class MJWarpSolver(NewtonSolver):
         if new_bits == 0:
             return
         self._warned_overflow_bits |= new_bits
+        convergence = new_bits & _iteration_limit_bits()
+        if convergence:
+            logger.warning(
+                "MJWarp solver reached its iteration limit (%s); the step did not converge. "
+                "Increase iterations or ls_iterations if this persists.",
+                ", ".join(_overflow_labels()[bit] for bit in sorted(_overflow_labels()) if convergence & bit),
+            )
+            new_bits &= ~convergence
+            if new_bits == 0:
+                return
 
         world_masks = masks[:-1]
         global_mask = int(masks[-1])
@@ -267,12 +280,50 @@ class MJWarpSolver(NewtonSolver):
         scope = f"{affected_worlds.size} environment(s) ({', '.join(worlds)})" if affected_worlds.size else ""
         if global_affected:
             scope = f"{scope} and the global world" if scope else "the global world"
-        logger.warning(
-            "MJWarp capacity overflow in %s: %s. "
-            "Increase the named capacity; dropped contacts or constraints can invalidate the simulation.",
-            scope,
-            ", ".join(names),
+        message = (
+            f"MJWarp capacity overflow in {scope}: {', '.join(names)}. "
+            "Increase the named capacity; dropped contacts or constraints can invalidate the simulation."
         )
+        usage = self.peak_usage()
+        if usage:
+            message += " Peak use so far: " + ", ".join(f"{k} {used}/{cap}" for k, (used, cap) in usage.items()) + "."
+        if self.cfg.overflow_action == "raise":
+            raise RuntimeError(message)
+        logger.warning(message)
+
+    def peak_usage(self) -> dict[str, tuple[int, int]]:
+        """Return the largest buffer use seen after a checked step, as ``{capacity: (peak, capacity)}``.
+
+        ``njmax`` is the constraint rows of the busiest world and ``naconmax`` the contacts over all worlds. Usage is
+        sampled after the last substep of each environment step, so a transient peak inside the substeps can be
+        missed; the overflow bits still catch any substep that overflowed. Empty unless overflow checks run
+        (debug mode or :attr:`MJWarpSolverCfg.overflow_action`), and with :attr:`MJWarpSolverCfg.use_mujoco_cpu`.
+        """
+        return {name: (peak, cap) for name, (peak, cap) in self._peak_usage.items()}
+
+    def _record_peak_usage(self) -> None:
+        """Update the peak constraint-row and contact counts from the latest step (one device read)."""
+        data = getattr(self.native, "mjw_data", None)
+        if self.cfg.use_mujoco_cpu or data is None or getattr(data, "nefc", None) is None:
+            return
+        for name, used, cap in (
+            ("njmax", int(data.nefc.numpy().max(initial=0)), int(data.njmax)),
+            ("naconmax", int(data.nacon.numpy()[0]), int(data.naconmax)),
+        ):
+            peak = self._peak_usage.get(name, (0, cap))[0]
+            self._peak_usage[name] = (max(peak, used), cap)
+
+
+@cache
+def _iteration_limit_bits() -> int:
+    """Return MuJoCo Warp's non-convergence bits, which share the overflow mask but are not capacity overflows."""
+    _, mujoco_warp = SolverMuJoCo.import_mujoco()
+    bits = 0
+    for name in ("ITERATIONS", "LS_ITERATIONS"):
+        flag = mujoco_warp.OverflowType.__members__.get(name)
+        if flag is not None:
+            bits |= int(flag)
+    return bits
 
 
 @cache

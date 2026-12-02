@@ -269,6 +269,6 @@ class NewtonSolver:
             " to tendons, such as MJWarp."
         )
 
-    def _diagnostic_observables(self) -> frozenset[str]:
-        """Return solver outputs this driver consumes for its own diagnostics."""
+    def _diagnostic_observables(self, debug: bool) -> frozenset[str]:
+        """Return solver outputs this driver consumes for its own diagnostics, given :attr:`NewtonCfg.debug_mode`."""
         return frozenset()

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import warnings
+from typing import Literal
 
 from isaaclab.utils import configclass
 
@@ -49,6 +50,20 @@ class MJWarpSolverCfg(NewtonSolverCfg):
 
     use_mujoco_cpu: bool = False
     """Whether to use the pure MuJoCo backend instead of `mujoco_warp`."""
+
+    overflow_action: Literal["debug", "warn", "raise"] = "debug"
+    """What to do when a capacity buffer overflows (``nconmax``, ``njmax``, the collision pipeline's contact buffer, or
+    a MuJoCo Warp buffer).
+
+    * ``"debug"``: warn only when :attr:`NewtonCfg.debug_mode` is enabled (no cost otherwise).
+    * ``"warn"``: warn in every run, without enabling the other debug diagnostics.
+    * ``"raise"``: raise a :class:`RuntimeError` naming the buffer at the first overflow, so a run does not continue
+      with dropped contacts or constraint rows.
+
+    ``"warn"`` and ``"raise"`` read the overflow bits and the buffer usage after every environment step, which
+    synchronizes the device once per step. Solver iteration limits (``iterations``, ``ls_iterations``) are reported
+    as non-convergence, never as an overflow, and never raise. Ignored with :attr:`use_mujoco_cpu`.
+    """
 
     disable_contacts: bool = False
     """Whether to disable contact computation in MuJoCo."""

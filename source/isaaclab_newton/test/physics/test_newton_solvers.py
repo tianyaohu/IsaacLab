@@ -238,17 +238,20 @@ def test_mujoco_cpu_reports_an_explicit_mode_instead_of_applying_it(caplog):
     assert any("already reproducible" in record.getMessage() for record in caplog.records)
 
 
-def _mjwarp_overflow_driver(world_masks: list[int], global_mask: int = 0) -> MJWarpSolver:
+def _mjwarp_overflow_driver(
+    world_masks: list[int], global_mask: int = 0, cfg: MJWarpSolverCfg | None = None
+) -> MJWarpSolver:
     """Return an MJWarpSolver driver carrying one overflow frame and convergence-log inputs."""
     native = SimpleNamespace(
         mjw_data=SimpleNamespace(solver_niter=wp.zeros(1, dtype=wp.int32, device="cpu")),
         mjw_model=SimpleNamespace(opt=SimpleNamespace(iterations=100)),
     )
-    driver = solver_driver(MJWarpSolver, MJWarpSolverCfg(), native)
+    driver = solver_driver(MJWarpSolver, cfg or MJWarpSolverCfg(), native)
     driver._step_observables = SimpleNamespace(
         overflow=wp.array([*world_masks, global_mask], dtype=wp.int32, device="cpu"),
     )
     driver._warned_overflow_bits = 0
+    driver._peak_usage = {}
     return driver
 
 
@@ -322,6 +325,7 @@ def test_mjwarp_overflow_is_not_read_without_debug() -> None:
     driver = solver_driver(MJWarpSolver, MJWarpSolverCfg(), SimpleNamespace())
     driver._step_observables = SimpleNamespace(overflow=ExplodingOverflow())
     driver._warned_overflow_bits = 0
+    driver._peak_usage = {}
 
     driver.check_step(False, False)
 
@@ -344,6 +348,68 @@ def test_mjwarp_cpu_debug_init_does_not_request_overflow() -> None:
 
     assert backend.solver_observables is None
     assert backend._step_observables is None
+
+
+def test_mjwarp_overflow_action_raise_stops_outside_debug() -> None:
+    """With ``overflow_action="raise"`` the first capacity overflow raises, naming the buffer, without debug mode."""
+    driver = _mjwarp_overflow_driver(
+        [int(SolverMuJoCo.OverflowBits.SOLVER_NCONMAX), 0], cfg=MJWarpSolverCfg(overflow_action="raise")
+    )
+
+    with pytest.raises(RuntimeError, match=r"capacity overflow in 1 environment\(s\) \(0\): .*nconmax"):
+        driver.check_step(False, False)
+
+
+def test_mjwarp_overflow_action_warn_reports_outside_debug(caplog) -> None:
+    """With ``overflow_action="warn"`` the overflow is reported although debug mode is off."""
+    driver = _mjwarp_overflow_driver(
+        [int(SolverMuJoCo.OverflowBits.CONTACT_PIPELINE)], cfg=MJWarpSolverCfg(overflow_action="warn")
+    )
+
+    with caplog.at_level(logging.WARNING, logger=mjwarp_solver_module.__name__):
+        driver.check_step(False, False)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "rigid_contact_max" in warnings[0]
+
+
+def test_mjwarp_iteration_limit_is_not_a_capacity_overflow(caplog) -> None:
+    """MuJoCo Warp's iteration-limit bits are reported as non-convergence and never raise."""
+    _, mujoco_warp = SolverMuJoCo.import_mujoco()
+    if "ITERATIONS" not in mujoco_warp.OverflowType.__members__:
+        pytest.skip("this MuJoCo Warp version has no iteration-limit bits")
+    bits = int(mujoco_warp.OverflowType.ITERATIONS) | int(mujoco_warp.OverflowType.LS_ITERATIONS)
+    driver = _mjwarp_overflow_driver([bits], cfg=MJWarpSolverCfg(overflow_action="raise"))
+
+    with caplog.at_level(logging.WARNING, logger=mjwarp_solver_module.__name__):
+        driver.check_step(False, False)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "did not converge" in warnings[0]
+    assert "capacity overflow" not in warnings[0]
+
+
+def test_mjwarp_peak_usage_keeps_the_largest_sample() -> None:
+    """Peak usage tracks the busiest world's constraint rows and the total contacts across checked steps."""
+    driver = _mjwarp_overflow_driver([0, 0], cfg=MJWarpSolverCfg(overflow_action="warn"))
+    data = driver.native.mjw_data
+    data.njmax, data.naconmax = 10, 20
+    for nefc, nacon in (([3, 7], 5), ([2, 4], 9)):
+        data.nefc = wp.array(nefc, dtype=wp.int32, device="cpu")
+        data.nacon = wp.array([nacon], dtype=wp.int32, device="cpu")
+        driver.check_step(False, False)
+
+    assert driver.peak_usage() == {"njmax": (7, 10), "naconmax": (9, 20)}
+
+
+def test_mjwarp_cpu_does_not_request_overflow_for_overflow_action() -> None:
+    """CPU MuJoCo has no overflow observable, so ``overflow_action`` does not request one."""
+    driver = solver_driver(MJWarpSolver, MJWarpSolverCfg(use_mujoco_cpu=True, overflow_action="raise"))
+
+    assert driver._diagnostic_observables(False) == frozenset()
+    assert driver._diagnostic_observables(True) == frozenset()
 
 
 # ----- Kamino ------------------------------------------------------------------------------
